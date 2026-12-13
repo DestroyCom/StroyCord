@@ -60,7 +60,9 @@ jobs:
           git commit -m "chore: update yt-dlp to $LATEST"
           git push --force origin "$BRANCH"
 
-          PR=$(gh pr list --head "$BRANCH" --base master --state open --json number --jq '.[0].number')
+          # Only a PR from this repository: a fork can open one with the same branch name
+          PR=$(gh pr list --head "$BRANCH" --base master --state open --json number,isCrossRepository \
+            --jq 'map(select(.isCrossRepository | not)) | .[0].number // empty')
           if [ -z "$PR" ]; then
             PR=$(gh pr create --base master --head "$BRANCH" \
               --title "chore: update yt-dlp to $LATEST" \
