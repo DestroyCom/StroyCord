@@ -56,9 +56,8 @@ describe('YouTube smoke tests', () => {
 
         proc.on('close', (code) => {
           if (done) return;
-          // Process ended cleanly before 1KB (shouldn't happen for a 3-min video)
-          if (code === 0 || code === null) resolve();
-          else reject(new Error(`yt-dlp exited with code ${code} after ${received} bytes`));
+          // Any exit before 1 KB is a failure, even a clean one or a signal (code null)
+          reject(new Error(`yt-dlp exited with code ${code} after ${received} bytes`));
         });
       }),
     TIMEOUT
