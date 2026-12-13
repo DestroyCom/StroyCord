@@ -1,4 +1,5 @@
 import type { ChildProcess } from 'node:child_process';
+import { once } from 'node:events';
 import {
   AudioPlayerStatus,
   createAudioPlayer,
@@ -6,6 +7,8 @@ import {
   demuxProbe,
   getVoiceConnection,
   joinVoiceChannel,
+  StreamType,
+  VoiceConnectionStatus,
 } from '@discordjs/voice';
 import { activePlayers, client } from 'src/Bot';
 import { captureError, captureMessage } from 'src/config/monitoring';
@@ -16,9 +19,10 @@ import { emptyNextSongs, removeCurrentPlayingSong } from 'src/database/queries/g
 import { getCurrentVoiceChannel, getFirstSong, getNextSongs } from 'src/database/queries/guilds/get';
 import { shiftSongs } from 'src/database/queries/guilds/update';
 import {
+  attachVoiceConnectionListeners,
   createAudioPlayerListener,
+  detachVoiceConnectionListeners,
   removeAllAudioPlayerListener,
-  voiceConnectionErrorListener,
 } from 'src/listeners/playerListeners';
 import type { songInterface } from 'src/utils/interfaces';
 
@@ -49,6 +53,7 @@ export const songPlayer = async (guildId: string) => {
     guildId: voiceChannel.guildId,
     adapterCreator,
   });
+  attachVoiceConnectionListeners(connection, guildId);
 
   if (!audioPlayer) {
     audioPlayer = createAudioPlayer();
@@ -99,6 +104,13 @@ export const songPlayer = async (guildId: string) => {
   // WebM/Opus (YouTube's usual best audio) is sent to Discord as-is; anything
   // else goes through ffmpeg + an Opus encoder (StreamType.Arbitrary).
   let probe: Awaited<ReturnType<typeof demuxProbe>>;
+  // demuxProbe answers "arbitrary" for a stream that ends before any data: tell that apart
+  // from a real non-Opus format (yt-dlp failed, e.g. HTTP 403, before writing anything)
+  let probedBytes = 0;
+  const countBytes = (chunk: Buffer) => {
+    probedBytes += chunk.length;
+  };
+  ytdlp.stdout.on('data', countBytes);
   try {
     probe = await demuxProbe(ytdlp.stdout, PROBE_SIZE);
   } catch (e) {
@@ -110,8 +122,23 @@ export const songPlayer = async (guildId: string) => {
     await skipSong(guildId);
     return;
   }
+  ytdlp.stdout.off('data', countBytes);
   // Skipped or stopped while probing: a newer song (or nothing) owns the player now
   if (ytdlpProcesses.get(guildId) !== ytdlp) return;
+
+  if (probedBytes === 0 && probe.type === StreamType.Arbitrary) {
+    // No audio at all: yt-dlp's 'close' handler reports its error, move on to the next song
+    // without starting ffmpeg on an empty stream
+    console.error(`[player] yt-dlp sent no audio for ${nextSong.url}`);
+    if (ytdlp.exitCode === null) await once(ytdlp, 'close').catch(() => {});
+    // Stopped (player gone) or skipped (a newer yt-dlp) meanwhile: nothing left to do here
+    if (activePlayers[guildId]?.audioPlayer !== audioPlayer || ytdlpProcesses.has(guildId)) return;
+    if (ytdlp.exitCode === 0) {
+      await sendErrorEmbed(guildId, nextSong.requestChannel, `Could not play **${nextSong.title}**`);
+    }
+    await skipSong(guildId);
+    return;
+  }
 
   console.log(`[player] streaming ${nextSong.url} via yt-dlp (${probe.type})`);
   const audioStream = createAudioResource(probe.stream, {
@@ -122,8 +149,6 @@ export const songPlayer = async (guildId: string) => {
 
   audioPlayer.play(audioStream);
   connection.subscribe(audioPlayer);
-
-  voiceConnectionErrorListener(guildId);
 };
 
 export const skipSong = async (guildId: string) => {
@@ -159,9 +184,12 @@ export const remove = async (guildId: string, isFromSkip: boolean = false) => {
       delete activePlayers[guildId];
     }
 
-    getVoiceConnection(guildId)?.disconnect();
-    getVoiceConnection(guildId)?.destroy();
-    getVoiceConnection(guildId)?.removeAllListeners();
+    // Listeners first: destroying the connection must not trigger the disconnect handler (another remove())
+    const connection = getVoiceConnection(guildId);
+    if (connection) {
+      detachVoiceConnectionListeners(connection);
+      if (connection.state.status !== VoiceConnectionStatus.Destroyed) connection.destroy();
+    }
   }
 };
 
