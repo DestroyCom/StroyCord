@@ -1,5 +1,4 @@
 import type { ChildProcess } from 'node:child_process';
-import { once } from 'node:events';
 import {
   AudioPlayerStatus,
   createAudioPlayer,
@@ -28,6 +27,10 @@ import type { songInterface } from 'src/utils/interfaces';
 
 // Current yt-dlp process per guild, killed on skip/stop so it doesn't linger in the background
 const ytdlpProcesses = new Map<string, ChildProcess>();
+
+// Current playback attempt per guild: a new song or a stop replaces it. Checked after every await
+// of a failure path, so a late recovery can't skip a song that started meanwhile.
+const playbackTokens = new Map<string, symbol>();
 
 // Bytes read to detect a WebM/Ogg Opus header before falling back to ffmpeg
 const PROBE_SIZE = 64 * 1024;
@@ -65,8 +68,19 @@ export const songPlayer = async (guildId: string) => {
   }
 
   killYtdlp(guildId);
+  const token = Symbol(nextSong.url);
+  playbackTokens.set(guildId, token);
+  const ownsPlayback = () => playbackTokens.get(guildId) === token;
+
   const ytdlp = createYtdlpStream(nextSong.url);
   ytdlpProcesses.set(guildId, ytdlp);
+  // 'close' also follows a spawn 'error' (exitCode is set before it): only this means the process is done
+  const closed = new Promise<void>((resolve) => ytdlp.once('close', () => resolve()));
+  const reportFailure = (message: string) =>
+    sendErrorEmbed(guildId, nextSong.requestChannel, message).catch((e) => {
+      console.error('[player] error embed failed:', e);
+      captureError(e, { guildId, step: 'sendErrorEmbed' });
+    });
 
   let stderrBuf = '';
   ytdlp.stderr.on('data', (chunk: Buffer) => {
@@ -118,8 +132,8 @@ export const songPlayer = async (guildId: string) => {
     console.error('[player] stream probe error:', e);
     captureError(e, { guildId, url: nextSong.url, step: 'demuxProbe' });
     killYtdlp(guildId);
-    await sendErrorEmbed(guildId, nextSong.requestChannel, `Could not play **${nextSong.title}**`);
-    await skipSong(guildId);
+    await reportFailure(`Could not play **${nextSong.title}**`);
+    if (ownsPlayback()) await skipSong(guildId);
     return;
   }
   ytdlp.stdout.off('data', countBytes);
@@ -130,13 +144,11 @@ export const songPlayer = async (guildId: string) => {
     // No audio at all: yt-dlp's 'close' handler reports its error, move on to the next song
     // without starting ffmpeg on an empty stream
     console.error(`[player] yt-dlp sent no audio for ${nextSong.url}`);
-    if (ytdlp.exitCode === null) await once(ytdlp, 'close').catch(() => {});
-    // Stopped (player gone) or skipped (a newer yt-dlp) meanwhile: nothing left to do here
-    if (activePlayers[guildId]?.audioPlayer !== audioPlayer || ytdlpProcesses.has(guildId)) return;
-    if (ytdlp.exitCode === 0) {
-      await sendErrorEmbed(guildId, nextSong.requestChannel, `Could not play **${nextSong.title}**`);
-    }
-    await skipSong(guildId);
+    await closed;
+    // Skipped or stopped meanwhile: a newer song (or nothing) owns the player now
+    if (!ownsPlayback()) return;
+    if (ytdlp.exitCode === 0) await reportFailure(`Could not play **${nextSong.title}**`);
+    if (ownsPlayback()) await skipSong(guildId);
     return;
   }
 
@@ -174,6 +186,7 @@ export const remove = async (guildId: string, isFromSkip: boolean = false) => {
     // Always release yt-dlp, the player and the voice connection, even if the DB update failed.
     // Listeners are removed before stop() so it can't trigger another skip.
     killYtdlp(guildId);
+    playbackTokens.delete(guildId);
 
     if (activePlayers[guildId]?.audioPlayer) {
       // Listeners are removed below, so the state change can't record the song being stopped
