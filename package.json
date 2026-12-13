@@ -13,7 +13,7 @@
     "lint": "biome check --write .",
     "lint:ci": "biome ci .",
     "test": "vitest run",
-    "test:functional": "vitest run src/tests/functional",
+    "test:functional": "vitest run --config vitest.functional.config.ts",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
     "changeset": "changeset",

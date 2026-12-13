@@ -11,6 +11,10 @@ concurrency:
   group: watch-ytdlp
   cancel-in-progress: false
 
+# master is protected (changes go through a pull request): the bump is pushed
+# to a branch, opened as a pull request and merged by the workflow itself.
+# Repository setting needed: Settings > Actions > General >
+# "Allow GitHub Actions to create and approve pull requests".
 # Least privilege by default; only the version-check job may push
 permissions:
   contents: read
@@ -20,7 +24,8 @@ jobs:
     name: Check yt-dlp version
     runs-on: ubuntu-latest
     permissions:
-      contents: write # commits the bumped .ytdlp-version to master
+      contents: write # pushes the bump branch and merges its pull request
+      pull-requests: write # opens the pull request
     outputs:
       updated: ${{ steps.check.outputs.updated }}
     steps:
@@ -36,19 +41,39 @@ jobs:
 
       - name: Check & update yt-dlp version
         id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BRANCH: chore/ytdlp-version
         run: |
           LATEST=$(curl -sf "https://pypi.org/pypi/yt-dlp/json" | jq -r '.info.version')
           CURRENT=$(tr -d '[:space:]' < .ytdlp-version 2>/dev/null || echo "")
           echo "Latest: $LATEST — Current: $CURRENT"
-          if [ -n "$LATEST" ] && [ "$LATEST" != "$CURRENT" ]; then
-            echo "$LATEST" > .ytdlp-version
-            git add .ytdlp-version
-            git commit -m "chore: update yt-dlp to $LATEST"
-            git push
-            echo "updated=true" >> "$GITHUB_OUTPUT"
-          else
+          if [ -z "$LATEST" ] || [ "$LATEST" = "null" ] || [ "$LATEST" = "$CURRENT" ]; then
             echo "updated=false" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+
+          # Pushing to master directly is refused (protected branch): go through a pull request
+          git switch -C "$BRANCH"
+          echo "$LATEST" > .ytdlp-version
+          git add .ytdlp-version
+          git commit -m "chore: update yt-dlp to $LATEST"
+          git push --force origin "$BRANCH"
+
+          PR=$(gh pr list --head "$BRANCH" --base master --state open --json number --jq '.[0].number')
+          if [ -z "$PR" ]; then
+            PR=$(gh pr create --base master --head "$BRANCH" \
+              --title "chore: update yt-dlp to $LATEST" \
+              --body "Automated bump of \`.ytdlp-version\` ($CURRENT → $LATEST) by the *Watch yt-dlp & rebuild* workflow." \
+              | grep -oE '[0-9]+$')
+          else
+            gh pr edit "$PR" --title "chore: update yt-dlp to $LATEST"
+          fi
+
+          # Merged here rather than with auto-merge: a merge made with GITHUB_TOKEN
+          # triggers no other workflow, so the rebuild below must run from this one
+          gh pr merge "$PR" --squash --delete-branch
+          echo "updated=true" >> "$GITHUB_OUTPUT"
 
   build:
     name: Rebuild Docker image
