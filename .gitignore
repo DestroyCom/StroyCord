@@ -3,4 +3,8 @@ node_modules
 logs*
 mongo*
 dist
-*player-script.js.worktrees/
+*player-script.js
+.worktrees/
+
+# Python wheels (downloaded by mongodb-memory-server tooling)
+*.whl

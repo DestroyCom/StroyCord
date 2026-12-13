@@ -17,7 +17,7 @@ The bot requires a running MongoDB instance and valid `.env` to start.
 **Tests (Vitest):**
 ```bash
 npm test                   # Run all tests
-npm run test:functional    # Functional tests only
+npm run test:functional    # Functional smoke tests (real YouTube, vitest.functional.config.ts)
 npm run test:coverage      # Run with coverage report
 ```
 
