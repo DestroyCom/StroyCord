@@ -58,6 +58,8 @@ SoundCloud (`src/utils/soundcloudUtils.ts`): `parseSoundcloudUrl` accepts tracks
 - Creates/reuses an `AudioPlayer` stored in the in-memory `activePlayers` map (exported from `Bot.ts`)
 - Streams audio via yt-dlp (`src/core/ytdlp.ts`, Opus preferred) → `demuxProbe` → `createAudioResource`. WebM/Opus (YouTube's usual best audio) goes to Discord as-is, with no ffmpeg or Opus encoding; other formats fall back to `StreamType.Arbitrary` (ffmpeg + Opus encoder). The yt-dlp process per guild is killed on skip/stop
 
+Voice connection listeners (`attachVoiceConnectionListeners`, `src/listeners/playerListeners.ts`) are attached once per connection (`joinVoiceChannel` returns the existing one for every song) and detached by `remove()` before it destroys the connection. A `Disconnected` connection gets 5 s to start signalling/connecting again (moved to another channel) before the queue is stopped. demuxProbe answers `arbitrary` for a stream that ends empty: `songPlayer` treats 0 bytes as a yt-dlp failure and skips without starting ffmpeg.
+
 `activePlayers` is an in-memory map `{ [guildId]: { audioPlayer } }` — the single source of truth for whether a guild is currently playing.
 
 ### yt-dlp (`src/core/ytdlp.ts`)
