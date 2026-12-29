@@ -141,6 +141,7 @@ GitHub Actions workflows chain in order: `create_tag.yml` → `build.yml` (Docke
 
 ## Gotchas
 
+- **`Lint & Test` check** — the name of the `ci.yml` job, meant to be a required check on `master`. `watch_ytdlp.yml` reports the same name on its own bump PR (the CI does not start by itself on a PR opened with `GITHUB_TOKEN`) after running the same steps: keep the name and the steps in sync in both files.
 - **Docker Alpine image** needs `ffmpeg`, `python3` and `py3-pip` — yt-dlp is a pip install (see yt-dlp section). The build stage sets `YOUTUBE_DL_SKIP_DOWNLOAD=true` (youtube-dl-exec's postinstall hits GitHub API rate limits); do the same locally if `npm ci` fails on it.
 - **Docker HEALTHCHECK** — the bot has no HTTP server: `src/core/healthcheck.ts` rewrites `/tmp/stroycord-healthy` every 30 s while the gateway is `Ready`; the image is unhealthy when the file is older than 90 s. Base image is pinned to `node:24-alpine3.24`, and `BGUTIL_VERSION` (Dockerfile) must match the `bgutil-provider` image tag in docker-compose.
 - **Opus encoder** — `@discordjs/opus` is an `optionalDependency`: it has no prebuilt binary for Node 24 on Alpine and its source build fails on arm64 (Apple Silicon / OrbStack). When it can't install, `prism-media` falls back to `opusscript` (pure JS/WASM, pinned to `0.0.8` to match prism-media's peer range). Don't move `@discordjs/opus` back to `dependencies`.

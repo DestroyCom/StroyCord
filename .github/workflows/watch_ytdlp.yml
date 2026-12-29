@@ -12,10 +12,13 @@ concurrency:
   cancel-in-progress: false
 
 # master is protected (changes go through a pull request): the bump is pushed
-# to a branch, opened as a pull request and merged by the workflow itself.
+# to a branch, opened as a pull request, tested and merged by the workflow itself.
+# The CI does not start by itself on a pull request opened with GITHUB_TOKEN (it
+# waits for a manual approval), so the "Lint & Test" check that master can require
+# is reported from here. A workflow_dispatch run of ci.yml would not count for it.
 # Repository setting needed: Settings > Actions > General >
 # "Allow GitHub Actions to create and approve pull requests".
-# Least privilege by default; only the version-check job may push
+# Least privilege by default; only the jobs that push or merge may write
 permissions:
   contents: read
 
@@ -24,10 +27,14 @@ jobs:
     name: Check yt-dlp version
     runs-on: ubuntu-latest
     permissions:
-      contents: write # pushes the bump branch and merges its pull request
+      contents: write # pushes the bump branch
       pull-requests: write # opens the pull request
     outputs:
       updated: ${{ steps.check.outputs.updated }}
+      version: ${{ steps.check.outputs.version }}
+      sha: ${{ steps.check.outputs.sha }}
+      tree: ${{ steps.check.outputs.tree }}
+      pr: ${{ steps.check.outputs.pr }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -72,15 +79,95 @@ jobs:
             gh pr edit "$PR" --title "chore: update yt-dlp to $LATEST"
           fi
 
-          # Merged here rather than with auto-merge: a merge made with GITHUB_TOKEN
-          # triggers no other workflow, so the rebuild below must run from this one
-          gh pr merge "$PR" --squash --delete-branch
-          echo "updated=true" >> "$GITHUB_OUTPUT"
+          {
+            echo "version=$LATEST"
+            echo "sha=$(git rev-parse HEAD)"
+            echo "tree=$(git rev-parse 'HEAD^{tree}')"
+            echo "pr=$PR"
+            echo "updated=true"
+          } >> "$GITHUB_OUTPUT"
+
+  # Same steps as the "Lint & Test" job of ci.yml: keep them in sync
+  test:
+    name: Test the bump
+    needs: check
+    if: needs.check.outputs.updated == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: master
+
+      # The bump is applied on master instead of checking out its branch: no code from
+      # a pull request branch runs here, where the npm cache is shared with master
+      - name: Apply the bump
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+          TREE: ${{ needs.check.outputs.tree }}
+        run: |
+          echo "$VERSION" > .ytdlp-version
+          git add .ytdlp-version
+          # The check is reported on the pushed commit: the tested files must be the same
+          if [ "$(git write-tree)" != "$TREE" ]; then
+            echo "::error::master changed since the bump was pushed: run the workflow again"
+            exit 1
+          fi
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+
+      - run: npm ci
+        env:
+          # youtube-dl-exec's postinstall calls the GitHub API: authenticate to avoid rate limits
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - run: npm run lint:ci
+
+      - run: npm test
+
+  # Skipped when the tests fail: the pull request then stays open
+  merge:
+    name: Merge the bump
+    needs: [check, test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # merges the pull request and deletes its branch
+      pull-requests: write # merges the pull request
+      statuses: write # reports the required check
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      SHA: ${{ needs.check.outputs.sha }}
+      PR: ${{ needs.check.outputs.pr }}
+    steps:
+      - name: Report the required check
+        run: |
+          # Must be the exact name of the ci.yml job required on master
+          gh api "repos/$GH_REPO/statuses/$SHA" \
+            -f state=success \
+            -f context="Lint & Test" \
+            -f description="Passed in the yt-dlp bump workflow" \
+            -f target_url="$GITHUB_SERVER_URL/$GH_REPO/actions/runs/$GITHUB_RUN_ID"
+
+      # Merged here rather than with auto-merge: a merge made with GITHUB_TOKEN
+      # triggers no other workflow, so the rebuild below must run from this one
+      - name: Merge the pull request
+        run: |
+          # GitHub can take a few seconds to take the status into account
+          for attempt in 1 2 3 4 5 6; do
+            if gh pr merge "$PR" --squash --delete-branch --match-head-commit "$SHA"; then
+              exit 0
+            fi
+            echo "Merge refused (attempt $attempt)"
+            sleep 10
+          done
+          exit 1
 
   build:
     name: Rebuild Docker image
-    needs: check
-    if: needs.check.outputs.updated == 'true'
+    needs: merge
     permissions:
       contents: read # build.yml only checks out and pushes to Docker Hub
     uses: ./.github/workflows/build.yml
