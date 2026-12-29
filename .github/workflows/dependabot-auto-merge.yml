@@ -1,6 +1,9 @@
 name: Dependabot auto-approve and merge
 
-on: pull_request_target
+# Not pull_request_target: GitHub blocks it by default on public repositories.
+# pull_request is enough: Dependabot's branches live in this repository, so its
+# GITHUB_TOKEN gets the permissions below (a pull request from a fork stays read-only).
+on: pull_request
 
 permissions:
   contents: write
