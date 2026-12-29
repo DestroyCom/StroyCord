@@ -31,7 +31,9 @@ jobs:
       pull-requests: write # opens the pull request
     outputs:
       updated: ${{ steps.check.outputs.updated }}
+      version: ${{ steps.check.outputs.version }}
       sha: ${{ steps.check.outputs.sha }}
+      tree: ${{ steps.check.outputs.tree }}
       pr: ${{ steps.check.outputs.pr }}
     steps:
       - uses: actions/checkout@v4
@@ -78,7 +80,9 @@ jobs:
           fi
 
           {
+            echo "version=$LATEST"
             echo "sha=$(git rev-parse HEAD)"
+            echo "tree=$(git rev-parse 'HEAD^{tree}')"
             echo "pr=$PR"
             echo "updated=true"
           } >> "$GITHUB_OUTPUT"
@@ -92,7 +96,22 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.check.outputs.sha }}
+          ref: master
+
+      # The bump is applied on master instead of checking out its branch: no code from
+      # a pull request branch runs here, where the npm cache is shared with master
+      - name: Apply the bump
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+          TREE: ${{ needs.check.outputs.tree }}
+        run: |
+          echo "$VERSION" > .ytdlp-version
+          git add .ytdlp-version
+          # The check is reported on the pushed commit: the tested files must be the same
+          if [ "$(git write-tree)" != "$TREE" ]; then
+            echo "::error::master changed since the bump was pushed: run the workflow again"
+            exit 1
+          fi
 
       - uses: actions/setup-node@v7
         with:
